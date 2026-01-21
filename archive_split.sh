@@ -2,8 +2,6 @@
 # Archive Split Script for Mac/Linux
 # Archives a folder, converts to base64, and splits into 24MB chunks
 
-set -e
-
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -55,44 +53,96 @@ echo "Output directory: $OUTPUT_DIR"
 echo ""
 
 # Step 1: Create ZIP archive
-TEMP_ZIP=$(mktemp)
 ZIP_NAME="archive_$(date +%Y%m%d_%H%M%S).zip"
+ZIP_PATH="$OUTPUT_DIR/$ZIP_NAME"
 
 echo -e "${YELLOW}Step 1: Creating ZIP archive...${NC}"
 cd "$(dirname "$FOLDER_TO_ARCHIVE")"
-zip -r "$TEMP_ZIP" "$(basename "$FOLDER_TO_ARCHIVE")" > /dev/null
-mv "$TEMP_ZIP" "$OUTPUT_DIR/$ZIP_NAME"
-echo -e "${GREEN}✓ Archive created: $ZIP_NAME${NC}"
+FOLDER_BASENAME=$(basename "$FOLDER_TO_ARCHIVE")
+
+if ! zip -r "$ZIP_PATH" "$FOLDER_BASENAME" > /dev/null 2>&1; then
+    echo -e "${RED}Error: Failed to create ZIP archive${NC}"
+    exit 1
+fi
+
+if [ ! -f "$ZIP_PATH" ]; then
+    echo -e "${RED}Error: ZIP file was not created${NC}"
+    exit 1
+fi
+
+ZIP_SIZE=$(stat -f%z "$ZIP_PATH" 2>/dev/null || stat -c%s "$ZIP_PATH" 2>/dev/null)
+echo -e "${GREEN}✓ Archive created: $ZIP_NAME ($ZIP_SIZE bytes)${NC}"
 
 # Step 2: Convert to base64
 echo -e "${YELLOW}Step 2: Converting to base64...${NC}"
 BASE64_FILE="$OUTPUT_DIR/${ZIP_NAME}.base64"
-base64 -i "$OUTPUT_DIR/$ZIP_NAME" -o "$BASE64_FILE"
-echo -e "${GREEN}✓ Base64 file created${NC}"
+
+# Try different base64 commands for compatibility
+if command -v base64 >/dev/null 2>&1; then
+    # Try Mac syntax first
+    if base64 -i "$ZIP_PATH" -o "$BASE64_FILE" 2>/dev/null; then
+        echo -e "${GREEN}✓ Base64 file created (Mac syntax)${NC}"
+    # Try Linux syntax
+    elif base64 "$ZIP_PATH" > "$BASE64_FILE" 2>/dev/null; then
+        echo -e "${GREEN}✓ Base64 file created (Linux syntax)${NC}"
+    else
+        echo -e "${RED}Error: Failed to convert to base64${NC}"
+        exit 1
+    fi
+else
+    echo -e "${RED}Error: base64 command not found${NC}"
+    exit 1
+fi
+
+if [ ! -f "$BASE64_FILE" ]; then
+    echo -e "${RED}Error: Base64 file was not created${NC}"
+    exit 1
+fi
 
 # Step 3: Split base64 into chunks
 echo -e "${YELLOW}Step 3: Splitting into chunks (max 24MB each)...${NC}"
 
 # Get file size
 FILE_SIZE=$(stat -f%z "$BASE64_FILE" 2>/dev/null || stat -c%s "$BASE64_FILE" 2>/dev/null)
+
+if [ -z "$FILE_SIZE" ] || [ "$FILE_SIZE" -eq 0 ]; then
+    echo -e "${RED}Error: Base64 file is empty or size could not be determined${NC}"
+    exit 1
+fi
+
 CHUNK_COUNT=$(( (FILE_SIZE + MAX_CHUNK_SIZE - 1) / MAX_CHUNK_SIZE ))
 
 echo "Base64 file size: $FILE_SIZE bytes"
 echo "Number of chunks: $CHUNK_COUNT"
 
+# Read base64 content
+BASE64_CONTENT=$(cat "$BASE64_FILE")
+CONTENT_LENGTH=${#BASE64_CONTENT}
+
+if [ "$CONTENT_LENGTH" -eq 0 ]; then
+    echo -e "${RED}Error: Base64 content is empty${NC}"
+    exit 1
+fi
+
 # Split the file
 CHUNK_NUM=1
 OFFSET=0
 
-while [ $OFFSET -lt $FILE_SIZE ]; do
+while [ $OFFSET -lt $CONTENT_LENGTH ]; do
     CHUNK_FILE="$OUTPUT_DIR/${CHUNK_PREFIX}.$(printf "%02d" $CHUNK_NUM)${CHUNK_EXTENSION}"
     
     # Calculate chunk size
-    REMAINING=$((FILE_SIZE - OFFSET))
+    REMAINING=$((CONTENT_LENGTH - OFFSET))
     CURRENT_CHUNK_SIZE=$((REMAINING < MAX_CHUNK_SIZE ? REMAINING : MAX_CHUNK_SIZE))
     
-    # Extract chunk using dd
-    dd if="$BASE64_FILE" of="$CHUNK_FILE" bs=1 skip=$OFFSET count=$CURRENT_CHUNK_SIZE 2>/dev/null
+    # Extract chunk substring
+    CHUNK_CONTENT="${BASE64_CONTENT:$OFFSET:$CURRENT_CHUNK_SIZE}"
+    echo -n "$CHUNK_CONTENT" > "$CHUNK_FILE"
+    
+    if [ ! -f "$CHUNK_FILE" ]; then
+        echo -e "${RED}Error: Failed to create chunk file $CHUNK_FILE${NC}"
+        exit 1
+    fi
     
     ACTUAL_SIZE=$(stat -f%z "$CHUNK_FILE" 2>/dev/null || stat -c%s "$CHUNK_FILE" 2>/dev/null)
     echo "  Created: $(basename "$CHUNK_FILE") (${ACTUAL_SIZE} bytes)"
@@ -102,7 +152,7 @@ while [ $OFFSET -lt $FILE_SIZE ]; do
 done
 
 # Cleanup temporary files
-rm -f "$BASE64_FILE" "$OUTPUT_DIR/$ZIP_NAME"
+rm -f "$BASE64_FILE" "$ZIP_PATH"
 
 echo ""
 echo -e "${GREEN}✓ Archive split completed successfully!${NC}"
